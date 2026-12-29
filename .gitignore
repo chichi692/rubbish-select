@@ -1,0 +1,7 @@
+node_modules
+dist
+.vite
+.screenshots
+.trae-html-share-packages
+.DS_Store
+*.local
