@@ -6,6 +6,7 @@ import {
   analyzeImage,
   buildCategoryBreakdown,
   selectDetected,
+  selectLowConfidence,
 } from '../lib/imageClassifier.js';
 import AppIcon from './AppIcon.vue';
 
@@ -39,6 +40,7 @@ const analysis = ref(null);
 const errorMessage = ref('');
 const notice = ref('');
 const sensitivity = ref('balanced');
+const pileMode = ref(false);
 const hoveredInstance = ref(null);
 
 let noticeTimer = null;
@@ -49,6 +51,16 @@ const detected = computed(() =>
 const isConfident = computed(() => Boolean(analysis.value?.confident) && detected.value.length > 0);
 const isNotGarbageScene = computed(() => analysis.value?.reason === 'not-garbage');
 const categoryBreakdown = computed(() => buildCategoryBreakdown(detected.value));
+const pileActive = computed(() => Boolean(analysis.value?.pile?.active));
+const pileBadgeText = computed(() => {
+  if (!analysis.value?.pile) return '';
+  if (!pileActive.value) return '单物品识别';
+  return analysis.value.pile.manual ? '多物品识别 · 手动' : '多物品识别 · 自动';
+});
+const lowConfidence = computed(() => {
+  if (!analysis.value || !pileActive.value) return [];
+  return selectLowConfidence(analysis.value, detected.value, sensitivity.value);
+});
 const topDetectedShare = computed(() => detected.value[0]?.share || 1);
 const sensitivityHint = computed(
   () => SENSITIVITY_LEVELS.find((level) => level.key === sensitivity.value)?.hint || '',
@@ -106,13 +118,13 @@ async function runAnalysis(blob) {
   errorMessage.value = '';
   analysis.value = null;
   try {
-    const result = await analyzeImage(blob, { onProgress: handleProgress });
+    const result = await analyzeImage(blob, { onProgress: handleProgress, pileMode: pileMode.value });
     analysis.value = result;
     status.value = 'done';
   } catch (error) {
     console.error('[recognizer] 识别失败', error);
     errorMessage.value =
-      '模型加载或识别失败。首次使用需要联网下载约 260MB 的识别模型，请检查网络后重试；如果浏览器不支持 WebAssembly，请更换 Chrome / Edge / Safari 新版本。';
+      '模型加载或识别失败。首次使用需要联网下载约 280MB 的单物品识别模型；多目标识别模型（约 190MB）会在首次识别垃圾堆时按需加载。请检查网络后重试；如果浏览器不支持 WebAssembly，请更换 Chrome / Edge / Safari 新版本。';
     status.value = 'error';
   }
 }
@@ -157,6 +169,12 @@ async function loadSample(sample) {
 }
 
 function retry() {
+  if (currentBlob.value) runAnalysis(currentBlob.value);
+}
+
+function togglePileMode() {
+  if (status.value === 'working') return;
+  pileMode.value = !pileMode.value;
   if (currentBlob.value) runAnalysis(currentBlob.value);
 }
 
@@ -332,6 +350,24 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <div class="pile-toggle" :class="{ 'is-on': pileMode }">
+            <button
+              type="button"
+              class="switch"
+              role="switch"
+              :aria-checked="pileMode"
+              :disabled="status === 'working'"
+              aria-label="多目标识别模式"
+              @click="togglePileMode"
+            >
+              <span class="switch__thumb"></span>
+            </button>
+            <div class="pile-toggle__text">
+              <strong>多目标识别（垃圾堆模式）</strong>
+              <small>{{ pileMode ? '已手动开启：强制使用多目标模型，适合垃圾堆、多物品互相遮挡的场景' : '自动：检测到多个互相重叠的垃圾个体时切换到多目标模型，也可手动强制开启' }}</small>
+            </div>
+          </div>
+
           <div class="samples">
             <span class="samples__label">没有照片？试试示例：</span>
             <div class="samples__list">
@@ -380,7 +416,7 @@ onBeforeUnmount(() => {
                 <span class="steps__num">2</span>
                 <div>
                   <strong>本地 AI 模型分析</strong>
-                  <p>先用垃圾检测模型框出每个垃圾个体，再用 267 类中文垃圾数据集训练的模型判断所属大类（可回收物 / 有害垃圾 / 厨余垃圾 / 其他垃圾），并保留细类参考。</p>
+                  <p>单物品默认走单物品识别路径；检测到多个互相重叠的垃圾个体时自动切换到多目标识别路径。两条路径都用 267 类中文垃圾数据集训练的模型判断所属大类（可回收物 / 有害垃圾 / 厨余垃圾 / 其他垃圾），并保留细类参考。</p>
                 </div>
               </li>
               <li>
@@ -400,7 +436,7 @@ onBeforeUnmount(() => {
             </div>
             <p class="model-note">
               <AppIcon name="info" :size="14" />
-              首次识别需联网下载约 260MB 模型，之后会缓存在浏览器中，图片全程不离开本机。
+              首次识别需联网下载约 280MB 单物品识别模型，多目标识别模型（约 190MB）会在识别垃圾堆时按需加载；模型会缓存在浏览器中，图片全程不离开本机。
             </p>
           </div>
 
@@ -415,7 +451,7 @@ onBeforeUnmount(() => {
               <span :style="{ width: `${Math.max(4, progress.percent)}%` }"></span>
             </div>
             <div class="progress-meta">
-              <span>{{ isModelLoading ? '首次加载约需下载 260MB 模型文件' : '图片不会上传，全部在本机完成' }}</span>
+              <span>{{ isModelLoading ? '模型加载完成后会缓存在浏览器中' : '图片不会上传，全部在本机完成' }}</span>
               <strong>{{ progress.percent }}%</strong>
             </div>
             <ol class="mini-steps">
@@ -474,7 +510,10 @@ onBeforeUnmount(() => {
             <template v-else>
               <div class="results__head">
                 <div>
-                  <p class="results__eyebrow">个体识别结果</p>
+                  <p class="results__eyebrow">
+                    个体识别结果
+                    <span v-if="pileBadgeText" class="pile-badge" :class="{ 'pile-badge--single': !pileActive }">{{ pileBadgeText }}</span>
+                  </p>
                   <h3 class="results__title">
                     画面中定位到 <em>{{ detected.length }}</em> 个垃圾个体
                   </h3>
@@ -529,6 +568,18 @@ onBeforeUnmount(() => {
                   </button>
                 </li>
               </ul>
+
+              <details v-if="lowConfidence.length" class="lowconf">
+                <summary>更多可能（低置信，{{ lowConfidence.length }} 项）</summary>
+                <ul class="lowconf__list">
+                  <li v-for="entry in lowConfidence" :key="entry.item.id" :class="`tone-${entry.category}`">
+                    <span class="lowconf__cat">{{ entry.categoryName }}</span>
+                    <span class="lowconf__name">{{ entry.fineName }}</span>
+                    <span class="lowconf__ratio">{{ formatPercent(entry.ratio) }}</span>
+                  </li>
+                </ul>
+                <p class="lowconf__tip">低置信候选未在照片上标框，仅供参考；被遮挡、过小或堆叠在下面的物品可能出现在这里。</p>
+              </details>
 
               <div class="breakdown">
                 <div class="breakdown__head">
@@ -1605,5 +1656,145 @@ onBeforeUnmount(() => {
   .result-pane .progress-panel {
     min-height: 280px;
   }
+}
+
+.pile-toggle {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+.pile-toggle.is-on {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+
+.pile-toggle__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pile-toggle__text strong {
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.pile-toggle__text small {
+  font-size: 11.5px;
+  color: var(--ink-mute);
+  line-height: 1.4;
+}
+
+.switch {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 22px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: #cbd5cf;
+  cursor: pointer;
+  transition: background 0.18s ease;
+}
+
+.switch:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.pile-toggle.is-on .switch {
+  background: var(--brand);
+}
+
+.switch__thumb {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition: transform 0.18s ease;
+}
+
+.pile-toggle.is-on .switch__thumb {
+  transform: translateX(18px);
+}
+
+.pile-badge {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--brand-soft);
+  color: var(--brand-dark);
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+
+.pile-badge--single {
+  background: #eef3ef;
+  color: var(--ink-soft);
+}
+
+.lowconf {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line);
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.7);
+}
+
+.lowconf summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+
+.lowconf__list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.lowconf__list li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--tone-bg);
+  color: var(--tone);
+  font-size: 11.5px;
+}
+
+.lowconf__name {
+  font-weight: 600;
+}
+
+.lowconf__ratio {
+  opacity: 0.75;
+  font-variant-numeric: tabular-nums;
+}
+
+.lowconf__tip {
+  margin: 8px 0 0;
+  font-size: 11px;
+  color: var(--ink-mute);
+  line-height: 1.5;
 }
 </style>

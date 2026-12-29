@@ -21,6 +21,19 @@ const HEAD_MODEL_URL = `${BASE_URL}models/garbage-head.bin`;
 const HEAD_MODEL_BYTES = 3.2 * 1024 * 1024;
 const SIGLIP_HEAD_MODEL_URL = `${BASE_URL}models/garbage-head-siglip.bin`;
 const SIGLIP_HEAD_MODEL_BYTES = 4.3 * 1024 * 1024;
+
+// 多物品（堆叠）路径专用模型：多目标检测器随基础模型一起加载（仅 20MB，用于自动路由），
+// 堆叠裁剪微调后的双编码器与分类头约 189MB，只在首次进入多物品路径时按需加载。
+const PILE_YOLO_MODEL_URL = `${BASE_URL}models/pile/waste-yolo11m-pile-int8.onnx`;
+const PILE_YOLO_MODEL_BYTES = 20.9 * 1024 * 1024;
+const PILE_CLIP_VISION_MODEL_URL = `${BASE_URL}models/pile/clip_vision_quantized.onnx`;
+const PILE_CLIP_VISION_MODEL_BYTES = 89.4 * 1024 * 1024;
+const PILE_SIGLIP_VISION_MODEL_URL = `${BASE_URL}models/pile/siglip_vision_quantized.onnx`;
+const PILE_SIGLIP_VISION_MODEL_BYTES = 96.1 * 1024 * 1024;
+const PILE_HEAD_MODEL_URL = `${BASE_URL}models/pile/clip_head.bin`;
+const PILE_HEAD_MODEL_BYTES = 3.2 * 1024 * 1024;
+const PILE_SIGLIP_HEAD_MODEL_URL = `${BASE_URL}models/pile/siglip_head.bin`;
+const PILE_SIGLIP_HEAD_MODEL_BYTES = 4.3 * 1024 * 1024;
 const MIRROR_HOST = 'https://hf-mirror.com/';
 const FALLBACK_HOST = 'https://huggingface.co/';
 const CLIP_EXPECTED_BYTES = 150 * 1024 * 1024;
@@ -60,6 +73,14 @@ const GATE_TILE_STRONG_PROB = 0.5;
 const GATE_TILE_MIN_STRONG = 2;
 const GATE_TILE_MARGIN_MIN = 2.0;
 const GATE_TILE_HEAD_MIN = 0.72;
+
+// 多物品路径（堆叠裁剪微调的平衡模型）单独标定的门控：微调时排除了「无法归类」类，模糊/无法归类的垃圾图
+// 最高置信度整体偏低（如用户样例 4380.jpg 的框与整图最高概率仅 0.216），且微调后 CLIP 特征与旧文本塔的 margin
+// 不再可比，因此多物品路径只用检测框/整图细分类置信度，未通过时用瓦片门控兜底。
+// 离线统计（E1 堆叠 30 / 真实垃圾 122 / 单物品 150 / 场景 36 / 用户样例 1）：E1、真实垃圾、用户样例 100% 通过，
+// 单物品 99.3% 通过；场景 5/36 通过（自动路由下场景不会进入多物品路径，仅手动强制开启时可能误判）。
+const PILE_GATE_BOX_PROB = 0.2;
+const PILE_GATE_HEAD_PROB = 0.3;
 
 // 证据融合参数（256px 端到端微调模型 + 量化 ONNX 实测缓存扫描得到）：只采用置信度 ≥0.35 的检测框
 // （低分框噪声大、且省去多余前向），网格瓦片权重 0.2；整图细分类概率作为强证据（权重 2.0）加入——
@@ -162,6 +183,24 @@ export const SENSITIVITY_LEVELS = [
 ];
 
 export const SENSITIVITY_MAP = Object.fromEntries(SENSITIVITY_LEVELS.map((level) => [level.key, level]));
+
+// 双路径：单物品路径沿用原检测器 + 原双编码器 + 原分类头（val_single 集成 91.12%）；
+// 多物品（堆叠）路径使用多目标检测器 + 堆叠裁剪微调后的双编码器/分类头（E1 合成堆叠 recall@6 34.0% → 46.8%）。
+// 自动路由：用多目标检测器做一次轻量检测，高置信框 ≥2 且存在重叠对（IoU>0.1）判定为堆叠场景；
+// 标定：E1 合成堆叠 30 张全部命中，multis 2×2 网格 100 张（不重叠）全部留在单物品路径，真实单物品/场景见 route_stats。
+// 也可由用户手动开关强制进入多物品路径。
+// 堆叠模式下放宽展示上限与相对权重门槛，主卡片列出高/中置信个体，其余候选放入「更多可能」折叠列表。
+const PILE_AUTO_MIN_BOXES = 2;
+const PILE_AUTO_OVERLAP_IOU = 0.1;
+// 多物品场景整图被多个物体稀释，但保留 0.5 权重的整图证据可提升大类覆盖（E1 big@6 73.3% → 80.2%）。
+const PILE_FULL_EVIDENCE_MULTI_WEIGHT = 0.5;
+const PILE_SENSITIVITY = {
+  strict: { maxItems: 6, relativeScore: 0.32 },
+  balanced: { maxItems: 10, relativeScore: 0.16 },
+  loose: { maxItems: 12, relativeScore: 0.08 },
+};
+const PILE_LOW_CONFIDENCE_MAX = 8;
+const PILE_LOW_CONFIDENCE_RATIO = 0.05;
 
 const recognisableItems = WASTE_ITEMS.filter((item) => item.en);
 
@@ -276,16 +315,16 @@ function isDetectorCompatible(detectorLabel, itemCategory) {
   return itemCategory === 'other' || itemCategory === 'hazardous';
 }
 
-async function loadYoloModel(report) {
+async function loadYoloSession(url, expectedBytes, label, report, from, to) {
   const ort = await import('onnxruntime-web');
   ort.env.wasm.wasmPaths = '/ort/';
   ort.env.wasm.numThreads = 1;
 
-  const detail = '正在加载垃圾检测模型（约 20MB）…';
-  report(72, detail);
-  const response = await fetch(YOLO_MODEL_URL);
-  if (!response.ok) throw new Error(`垃圾检测模型加载失败：HTTP ${response.status}`);
-  const total = Number(response.headers.get('content-length')) || YOLO_MODEL_BYTES;
+  const detail = `正在加载${label}…`;
+  report(from, detail);
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${label}加载失败：HTTP ${response.status}`);
+  const total = Number(response.headers.get('content-length')) || expectedBytes;
   let buffer;
   if (response.body && typeof response.body.getReader === 'function') {
     const reader = response.body.getReader();
@@ -296,7 +335,7 @@ async function loadYoloModel(report) {
       if (done) break;
       chunks.push(value);
       received += value.length;
-      report(72 + Math.min(8, Math.round((received / total) * 8)), detail);
+      report(from + Math.round(((to - from) * received) / total), detail);
     }
     buffer = new Uint8Array(received);
     let offset = 0;
@@ -307,7 +346,7 @@ async function loadYoloModel(report) {
   } else {
     buffer = new Uint8Array(await response.arrayBuffer());
   }
-  report(81, '正在初始化垃圾检测模型…');
+  report(to, `正在初始化${label}…`);
   const session = await ort.InferenceSession.create(buffer, { executionProviders: ['wasm'] });
   return { ort, session };
 }
@@ -447,18 +486,28 @@ async function loadAssets(host, onProgress) {
   stage = '加载视觉模型';
   report(25, `${stage}（约 185MB）…`);
   const visionClip = await loadVisionClient(
-    CLIP_VISION_MODEL_URL, CLIP_VISION_MODEL_BYTES, 'CLIP 视觉模型（约 85MB）', report, 25, 51,
+    CLIP_VISION_MODEL_URL, CLIP_VISION_MODEL_BYTES, 'CLIP 视觉模型（约 85MB）', report, 25, 49,
   );
   const visionSiglip = await loadVisionClient(
-    SIGLIP_VISION_MODEL_URL, SIGLIP_VISION_MODEL_BYTES, 'SigLIP 视觉模型（约 92MB）', report, 51, 72,
+    SIGLIP_VISION_MODEL_URL, SIGLIP_VISION_MODEL_BYTES, 'SigLIP 视觉模型（约 92MB）', report, 49, 70,
   );
 
   // 垃圾检测模型加载失败时仍可用网格裁剪完成识别。
   let yolo = null;
   try {
-    yolo = await loadYoloModel(report);
+    yolo = await loadYoloSession(YOLO_MODEL_URL, YOLO_MODEL_BYTES, '垃圾检测模型（约 20MB）', report, 70, 77);
   } catch (error) {
     console.warn('[classifier] 垃圾检测模型加载失败，改用多区域裁剪模式', error);
+  }
+
+  // 多目标检测模型（约 20MB）：只用于双路径路由与多物品路径；加载失败时自动退回单物品路径。
+  let pileYolo = null;
+  try {
+    pileYolo = await loadYoloSession(
+      PILE_YOLO_MODEL_URL, PILE_YOLO_MODEL_BYTES, '多目标检测模型（约 20MB）', report, 77, 84,
+    );
+  } catch (error) {
+    console.warn('[classifier] 多目标检测模型加载失败，将只使用单物品路径', error);
   }
 
   // 细分类头：两个编码器各接一个 267 类分类头，logit 等权融合。
@@ -466,9 +515,9 @@ async function loadAssets(host, onProgress) {
   let head = null;
   let headSiglip = null;
   try {
-    head = await loadGarbageHead(HEAD_MODEL_URL, HEAD_MODEL_BYTES, '细分类模型（约 3MB）', report, 84, 90);
+    head = await loadGarbageHead(HEAD_MODEL_URL, HEAD_MODEL_BYTES, '细分类模型（约 3MB）', report, 84, 89);
     headSiglip = await loadGarbageHead(
-      SIGLIP_HEAD_MODEL_URL, SIGLIP_HEAD_MODEL_BYTES, 'SigLIP 细分类模型（约 4MB）', report, 90, 96,
+      SIGLIP_HEAD_MODEL_URL, SIGLIP_HEAD_MODEL_BYTES, 'SigLIP 细分类模型（约 4MB）', report, 89, 94,
     );
   } catch (error) {
     console.warn('[classifier] 细分类模型加载失败，回退到 CLIP 零样本分类', error);
@@ -477,7 +526,7 @@ async function loadAssets(host, onProgress) {
   }
 
   // 将每种垃圾的名称（及同义提示词）编码成向量并取平均，作为该类型的文本原型（仅用于整图场景判断）。
-  report(98, '正在编码垃圾类型标签…');
+  report(96, '正在编码垃圾类型标签…');
   const prompts = [];
   const promptOwners = [];
   recognisableItems.forEach((item, index) => {
@@ -511,7 +560,7 @@ async function loadAssets(host, onProgress) {
   const sceneVectors = allVectors.slice(sceneOffset);
 
   report(100, '识别模型已就绪');
-  return { processor, visionClip, visionSiglip, itemVectors, sceneVectors, yolo, head, headSiglip };
+  return { processor, visionClip, visionSiglip, itemVectors, sceneVectors, yolo, pileYolo, head, headSiglip };
 }
 
 async function getClassifier(onProgress) {
@@ -535,6 +584,49 @@ async function getClassifier(onProgress) {
     });
   }
   return assetsPromise;
+}
+
+// 多物品路径模型（堆叠裁剪微调的 CLIP / SigLIP 编码器与分类头，约 189MB）：
+// 首次进入多物品路径时按需加载并缓存，单物品路径不会触发这部分下载与内存占用。
+async function loadPileAssets(onProgress) {
+  const report = (percent, detail) => onProgress?.(Math.max(0, Math.min(100, percent)), detail);
+  report(2, '正在加载多目标识别模型（约 189MB，仅首次）…');
+  const visionClip = await loadVisionClient(
+    PILE_CLIP_VISION_MODEL_URL, PILE_CLIP_VISION_MODEL_BYTES, '多目标 CLIP 视觉模型（约 85MB）', report, 2, 40,
+  );
+  const visionSiglip = await loadVisionClient(
+    PILE_SIGLIP_VISION_MODEL_URL, PILE_SIGLIP_VISION_MODEL_BYTES, '多目标 SigLIP 视觉模型（约 92MB）', report, 40, 80,
+  );
+  const head = await loadGarbageHead(
+    PILE_HEAD_MODEL_URL, PILE_HEAD_MODEL_BYTES, '多目标 CLIP 细分类模型（约 3MB）', report, 80, 89,
+  );
+  const headSiglip = await loadGarbageHead(
+    PILE_SIGLIP_HEAD_MODEL_URL, PILE_SIGLIP_HEAD_MODEL_BYTES, '多目标 SigLIP 细分类模型（约 4MB）', report, 89, 98,
+  );
+  report(100, '多目标识别模型已就绪');
+  return { visionClip, visionSiglip, head, headSiglip };
+}
+
+let pileAssetsPromise = null;
+let loadedPileAssets = null;
+
+async function getPileClassifier(onProgress) {
+  if (loadedPileAssets) {
+    onProgress?.(100, '多目标识别模型已就绪');
+    return loadedPileAssets;
+  }
+  if (!pileAssetsPromise) {
+    pileAssetsPromise = loadPileAssets(onProgress)
+      .then((assets) => {
+        loadedPileAssets = assets;
+        return assets;
+      })
+      .catch((error) => {
+        pileAssetsPromise = null;
+        throw error;
+      });
+  }
+  return pileAssetsPromise;
 }
 
 // 视觉编码器 Worker 客户端：负责初始化会话并把裁剪图张量送进 Worker 推理，返回 L2 归一化特征向量。
@@ -740,18 +832,71 @@ function decodeYoloOutput(tensor, imageWidth, imageHeight, inputInfo) {
   return kept;
 }
 
+// 运行指定检测器（输入 640 letterbox，输出 NMS 后的个体框）。
+async function detectObjects(yolo, image) {
+  if (!yolo?.session) return [];
+  try {
+    const { ort, session } = yolo;
+    const inputInfo = buildYoloInput(image);
+    const inputTensor = new ort.Tensor('float32', inputInfo.data, inputInfo.dims);
+    const output = await session.run({ [session.inputNames[0]]: inputTensor });
+    return decodeYoloOutput(output[session.outputNames[0]], image.width, image.height, inputInfo);
+  } catch (error) {
+    console.warn('[classifier] 垃圾检测推理失败，已跳过检测框', error);
+    return [];
+  }
+}
+
+// 统计检测框之间的重叠对数（IoU > 阈值）：堆叠场景的框互相遮挡重叠，网格摆放的多物品场景几乎不重叠。
+function countOverlapPairs(detections, iouThreshold) {
+  let pairs = 0;
+  for (let i = 0; i < detections.length; i += 1) {
+    for (let j = i + 1; j < detections.length; j += 1) {
+      if (intersectionOverUnion(detections[i].box, detections[j].box) > iouThreshold) pairs += 1;
+    }
+  }
+  return pairs;
+}
+
 /**
- * 对一张垃圾堆照片做多区域、多标签的个体识别。
+ * 对一张垃圾照片做个体识别，分两条路径：
+ * - 单物品路径（默认）：原检测器 + 原双编码器/分类头，保持单物品识别精度不变；
+ * - 多物品（堆叠）路径：多目标检测器 + 堆叠裁剪微调后的双编码器/分类头，自动在检测框 ≥2 且互相重叠时启用，
+ *   也可由 pileMode 手动强制开启。
  * 返回按证据分数排序的候选种类，以及每个个体的定位框 proposals。
  */
-export async function analyzeImage(blob, { onProgress } = {}) {
+export async function analyzeImage(blob, { onProgress, pileMode = false } = {}) {
   const started = performance.now();
-  const assets = await getClassifier(onProgress);
+  const baseAssets = await getClassifier(onProgress);
   const { RawImage } = await loadTransformers();
 
   const image = await RawImage.fromBlob(blob);
   const width = image.width;
   const height = image.height;
+
+  // 0. 双路径路由：先用多目标检测器做一次轻量检测（约 20MB，随基础模型常驻），
+  //    高置信框 ≥2 且存在重叠对时判定为堆叠场景，切换到多物品路径。
+  const routeDetections = await detectObjects(baseAssets.pileYolo, image);
+  const routeHigh = routeDetections.filter((detection) => detection.score >= MULTI_BOX_CONF);
+  const overlapPairs = countOverlapPairs(routeHigh, PILE_AUTO_OVERLAP_IOU);
+  const autoPile = Boolean(baseAssets.pileYolo) && routeHigh.length >= PILE_AUTO_MIN_BOXES && overlapPairs >= 1;
+
+  let usePile = false;
+  let pileAssets = null;
+  if (baseAssets.pileYolo && (Boolean(pileMode) || autoPile)) {
+    try {
+      pileAssets = await getPileClassifier(onProgress);
+      usePile = true;
+    } catch (error) {
+      console.warn('[classifier] 多目标识别模型加载失败，回退单物品路径', error);
+    }
+  }
+
+  // 多物品路径复用基础模型的分词器/预处理器与文本原型，替换检测器、双编码器与分类头。
+  const assets = usePile ? { ...baseAssets, ...pileAssets, yolo: baseAssets.pileYolo } : baseAssets;
+  const detections = usePile ? routeDetections : await detectObjects(baseAssets.yolo, image);
+  const confidentDetections = detections.filter((detection) => detection.score >= MULTI_BOX_CONF);
+  const isPile = usePile;
 
   // 1. 整图特征与拒识：先判断画面里是否像有垃圾。
   const fullFeat = await embedImage(assets, image);
@@ -764,25 +909,7 @@ export async function analyzeImage(blob, { onProgress } = {}) {
   const margin = fullSims[topIndex] - sceneSims[sceneTopIndex];
   const useTrainedClassifier = Boolean(assets.head && assets.headSiglip);
 
-  // 1.1 检测器定位每个个体（在拒识之前执行，用区域级细分类置信度辅助判断画面是否含垃圾）。
-  let detections = [];
-  if (assets.yolo?.session) {
-    try {
-      const { ort, session } = assets.yolo;
-      const inputInfo = buildYoloInput(image);
-      const inputTensor = new ort.Tensor('float32', inputInfo.data, inputInfo.dims);
-      const output = await session.run({ [session.inputNames[0]]: inputTensor });
-      detections = decodeYoloOutput(
-        output[session.outputNames[0]],
-        width,
-        height,
-        inputInfo,
-      );
-    } catch (error) {
-      console.warn('[classifier] 垃圾检测推理失败，已跳过检测框', error);
-    }
-  }
-  const confidentDetections = detections.filter((detection) => detection.score >= MULTI_BOX_CONF);
+  // 1.1 检测器框已在路由阶段得到，这里只保留高置信框用于后续证据与拒识（区域级细分类置信度辅助判断画面是否含垃圾）。
 
   // 1.2 高置信框先做细分类（最多 GATE_MAX_BOXES 个）：一方面给出区域级置信度用于拒识，
   // 另一方面结果缓存下来，通过拒识后直接复用，不重复前向。
@@ -803,9 +930,11 @@ export async function analyzeImage(blob, { onProgress } = {}) {
   const fullHeadProbs = useTrainedClassifier ? ensembleHeadProbs(assets, fullFeat) : null;
   const headTop = fullHeadProbs ? Math.max(...fullHeadProbs) : 0;
   const baseGatePass = useTrainedClassifier
-    ? boxProbMax >= GATE_BOX_PROB
-      || (headTop >= GATE_HEAD_PROB && margin >= GATE_MARGIN_WITH_HEAD)
-      || (margin >= GATE_MARGIN && headTop >= GATE_HEAD_MIN)
+    ? isPile
+      ? boxProbMax >= PILE_GATE_BOX_PROB || headTop >= PILE_GATE_HEAD_PROB
+      : boxProbMax >= GATE_BOX_PROB
+        || (headTop >= GATE_HEAD_PROB && margin >= GATE_MARGIN_WITH_HEAD)
+        || (margin >= GATE_MARGIN && headTop >= GATE_HEAD_MIN)
     : margin >= SCENE_MARGIN && fullSims[topIndex] >= MIN_GARBAGE_SIM;
 
   // 1.3 3×3 瓦片概率：细分类模式下按需计算并缓存（门控通过后在 2.2 复用，不重复前向）。
@@ -842,8 +971,9 @@ export async function analyzeImage(blob, { onProgress } = {}) {
   };
 
   // 1.4 瓦片门控：基础三路未通过且 margin 或整图置信度达到前置条件时，用局部瓦片置信度兜底判断画面是否含垃圾。
+  // 多物品路径不依赖 margin，未通过基础门控时直接计算瓦片兜底。
   let tileGatePass = false;
-  if (useTrainedClassifier && !baseGatePass && (margin >= GATE_TILE_MARGIN_MIN || headTop >= GATE_TILE_HEAD_MIN)) {
+  if (useTrainedClassifier && !baseGatePass && (isPile || margin >= GATE_TILE_MARGIN_MIN || headTop >= GATE_TILE_HEAD_MIN)) {
     const tiles = await computeTiles();
     let tileMax = 0;
     let strongTiles = 0;
@@ -877,6 +1007,7 @@ export async function analyzeImage(blob, { onProgress } = {}) {
       proposals: [],
       top,
       sceneTop,
+      pile: { active: false, auto: false, manual: Boolean(pileMode), path: 'single', overlapPairs },
       regionInfo: { tilesUsed: 0, detectionBoxes: detections.length, detectorAvailable: Boolean(assets.yolo?.session) },
       elapsedMs: Math.round(performance.now() - started),
     };
@@ -897,11 +1028,13 @@ export async function analyzeImage(blob, { onProgress } = {}) {
   };
 
   // 2.0 整图证据：单物品图整图即目标（与微调训练分布一致），整图细分类概率作为强证据加入；
-  // 多物品场景（高置信框数量 > FULL_EVIDENCE_MAX_BOXES）整图特征被多个物体稀释，不加入整图证据。
+  // 多物品场景（高置信框数量 > FULL_EVIDENCE_MAX_BOXES）整图特征被多个物体稀释：
+  // 单物品路径不加入整图证据，多物品路径保留 0.5 权重以提升大类覆盖（离线 E1 big@6 73.3% → 80.2%）。
   let fullEvidenceWeight = 0;
   if (fullHeadProbs) {
+    const multiFullWeight = isPile ? PILE_FULL_EVIDENCE_MULTI_WEIGHT : FULL_EVIDENCE_MULTI_WEIGHT;
     const fullWeight = confidentDetections.length > FULL_EVIDENCE_MAX_BOXES
-      ? FULL_EVIDENCE_MULTI_WEIGHT
+      ? multiFullWeight
       : FULL_EVIDENCE_WEIGHT;
     if (fullWeight > 0) {
       fullEvidenceWeight = fullWeight;
@@ -1058,7 +1191,7 @@ export async function analyzeImage(blob, { onProgress } = {}) {
 
   console.debug(
     '[garbage-recognizer]',
-    `regions: box(${detectionBoxes})+tiles(${tilesUsed})`,
+    `path: ${isPile ? 'pile' : 'single'} regions: box(${detectionBoxes})+tiles(${tilesUsed}) overlapPairs(${overlapPairs})`,
     candidates
       .slice(0, 8)
       .map((entry) => `${entry.item.name}:${entry.score.toFixed(2)}`)
@@ -1073,6 +1206,7 @@ export async function analyzeImage(blob, { onProgress } = {}) {
     // 整图 267 类概率与已计入的整图权重：供展示层按物体聚合大类时把整图证据归入单物品个体。
     fullProbs: fullHeadProbs,
     fullWeight: fullEvidenceWeight,
+    pile: { active: isPile, auto: autoPile, manual: Boolean(pileMode), path: isPile ? 'pile' : 'single', overlapPairs },
     top,
     sceneTop,
     regionInfo: { tilesUsed, detectionBoxes, detectorAvailable: Boolean(assets.yolo?.session) },
@@ -1149,7 +1283,10 @@ function winningScore(object) {
  */
 export function selectDetected(result, sensitivityKey = 'balanced') {
   if (!result?.confident) return [];
-  const config = SENSITIVITY_MAP[sensitivityKey] || SENSITIVITY_MAP.balanced;
+  const baseConfig = SENSITIVITY_MAP[sensitivityKey] || SENSITIVITY_MAP.balanced;
+  const config = result?.pile?.active
+    ? { ...baseConfig, ...(PILE_SENSITIVITY[baseConfig.key] || {}) }
+    : baseConfig;
   const proposals = result.proposals || [];
 
   // 1) 检测框个体：每个高置信检测框一个个体。
@@ -1303,4 +1440,42 @@ export function buildCategoryBreakdown(detected) {
   })
     .filter(Boolean)
     .sort((a, b) => b.share - a.share);
+}
+
+/**
+ * 堆叠模式的「更多可能（低置信）」列表：从全部候选类别中排除主卡片已展示的细类，
+ * 按相对最高证据的比例截取剩余候选（最多 PILE_LOW_CONFIDENCE_MAX 项），供前端折叠展示。
+ */
+export function selectLowConfidence(result, detected = [], sensitivityKey = 'balanced') {
+  if (!result?.pile?.active) return [];
+  const candidates = result.candidates || [];
+  if (!candidates.length) return [];
+  const shown = new Set();
+  for (const entry of detected) {
+    if (entry.item?.id) shown.add(entry.item.id);
+    if (entry.item?.name) shown.add(entry.item.name);
+    for (const name of entry.fineNames || []) shown.add(name);
+  }
+  // 分母取「最高候选证据」与「最高主卡片证据」的较大值：主卡片按检测框大类约束聚合，
+  // 可能出现候选榜首类别未进入主卡片的情况，用主卡片证据做分母避免低置信列表出现 100% 的相对占比。
+  const topScore = Math.max(candidates[0]?.score || 0, detected[0]?.score || 0) || 1;
+  const out = [];
+  for (const candidate of candidates) {
+    if (!(candidate.score > 0)) break;
+    const ratio = candidate.score / topScore;
+    if (ratio < PILE_LOW_CONFIDENCE_RATIO) break;
+    const { item } = candidate;
+    if (!item || shown.has(item.id) || shown.has(item.name)) continue;
+    shown.add(item.id);
+    shown.add(item.name);
+    out.push({
+      item,
+      category: item.category,
+      categoryName: CATEGORIES[item.category]?.name || item.category,
+      fineName: item.name,
+      ratio,
+    });
+    if (out.length >= PILE_LOW_CONFIDENCE_MAX) break;
+  }
+  return out;
 }
